@@ -14,6 +14,7 @@ const {
   decodeCursor,
   encodeCursor,
 } = require("./videoPagination");
+const { enrichVideosFromOembed } = require("./youtubeOembed");
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -95,7 +96,12 @@ async function addYoutubeMetadata(videos) {
   const videoIds = [
     ...new Set(videos.map((video) => video.youtube_video_id).filter(Boolean)),
   ];
-  if (!apiKey) return { videos, status: "not_configured" };
+  if (!apiKey) {
+    return {
+      videos: await enrichVideosFromOembed(videos, axios.get.bind(axios)),
+      status: "not_configured",
+    };
+  }
   if (videoIds.length === 0) return { videos, status: "not_applicable" };
 
   const metadataById = new Map();
@@ -194,7 +200,10 @@ async function addYoutubeMetadata(videos) {
       "YouTube metadata error:",
       error.response?.status || error.message
     );
-    return { videos, status: "unavailable" };
+    return {
+      videos: await enrichVideosFromOembed(videos, axios.get.bind(axios)),
+      status: "unavailable",
+    };
   }
 
   while (youtubeMetadataCache.size > 1000) {
