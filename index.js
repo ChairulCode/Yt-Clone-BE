@@ -105,6 +105,7 @@ async function addYoutubeMetadata(videos) {
         ...video,
         title: sourceVideo.snippet.title,
         description: sourceVideo.snippet.description,
+        published_at: sourceVideo.snippet.publishedAt,
         thumbnail:
           thumbnails.maxres?.url ||
           thumbnails.high?.url ||
