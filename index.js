@@ -43,40 +43,66 @@ function requireAuth(req, res, next) {
   }
 }
 
+function parsePositiveId(value) {
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function chunk(items, size) {
+  const chunks = [];
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+  return chunks;
+}
+
 async function addYoutubeMetadata(videos) {
   const apiKey = process.env.YOUTUBE_API_KEY;
-  const videoIds = [...new Set(videos.map((video) => video.embed_id).filter(Boolean))];
+  const videoIds = [
+    ...new Set(videos.map((video) => video.youtube_video_id).filter(Boolean)),
+  ];
   if (!apiKey || videoIds.length === 0) return videos;
 
   try {
-    const videoResponse = await axios.get(
-      "https://www.googleapis.com/youtube/v3/videos",
-      {
-        params: {
-          part: "snippet,statistics",
-          id: videoIds.join(","),
-          key: apiKey,
-        },
-        timeout: 10000,
-      }
+    const videoBatches = await Promise.all(
+      chunk(videoIds, 50).map(async (ids) => {
+        const response = await axios.get(
+          "https://www.googleapis.com/youtube/v3/videos",
+          {
+            params: {
+              part: "snippet,statistics",
+              id: ids.join(","),
+              key: apiKey,
+            },
+            timeout: 10000,
+          }
+        );
+        return response.data.items || [];
+      })
     );
-    const youtubeVideos = videoResponse.data.items || [];
+    const youtubeVideos = videoBatches.flat();
     const channelIds = [
       ...new Set(youtubeVideos.map((video) => video.snippet.channelId)),
     ];
-    const channelResponse = channelIds.length
-      ? await axios.get("https://www.googleapis.com/youtube/v3/channels", {
-          params: {
-            part: "snippet,statistics",
-            id: channelIds.join(","),
-            key: apiKey,
-          },
-          timeout: 10000,
-        })
-      : { data: { items: [] } };
+    const channelBatches = await Promise.all(
+      chunk(channelIds, 50).map(async (ids) => {
+        const response = await axios.get(
+          "https://www.googleapis.com/youtube/v3/channels",
+          {
+            params: {
+              part: "snippet,statistics",
+              id: ids.join(","),
+              key: apiKey,
+            },
+            timeout: 10000,
+          }
+        );
+        return response.data.items || [];
+      })
+    );
 
     const channels = new Map(
-      (channelResponse.data.items || []).map((channel) => [
+      channelBatches.flat().map((channel) => [
         channel.id,
         {
           avatar:
@@ -95,8 +121,8 @@ async function addYoutubeMetadata(videos) {
       youtubeVideos.map((video) => [video.id, video])
     );
 
-    return videos.map((video) => {
-      const sourceVideo = youtubeVideosById.get(video.embed_id);
+    const enrichedVideos = videos.map((video) => {
+      const sourceVideo = youtubeVideosById.get(video.youtube_video_id);
       if (!sourceVideo) return video;
 
       const sourceChannel = channels.get(sourceVideo.snippet.channelId);
@@ -106,21 +132,51 @@ async function addYoutubeMetadata(videos) {
         title: sourceVideo.snippet.title,
         description: sourceVideo.snippet.description,
         published_at: sourceVideo.snippet.publishedAt,
+        youtube_channel_id: sourceVideo.snippet.channelId,
         thumbnail:
           thumbnails.maxres?.url ||
           thumbnails.high?.url ||
           thumbnails.medium?.url ||
           thumbnails.default?.url ||
           video.thumbnail,
-        views: Number(sourceVideo.statistics?.viewCount || video.views),
+        youtube_views:
+          sourceVideo.statistics?.viewCount != null
+            ? Number(sourceVideo.statistics.viewCount)
+            : video.youtube_views,
         channel_name: sourceVideo.snippet.channelTitle,
-        channel_id: sourceVideo.snippet.channelId,
         channel_url: `https://www.youtube.com/channel/${sourceVideo.snippet.channelId}`,
         channel_avatar: sourceChannel?.avatar || null,
         channel_subscribers: sourceChannel?.subscribers || null,
       };
     });
+
+    const channelUpdates = enrichedVideos.filter(
+      (video) => video.id && video.youtube_channel_id
+    );
+    if (channelUpdates.length > 0) {
+      const channelCases = channelUpdates
+        .map(() => "WHEN ? THEN ?")
+        .join(" ");
+      const viewCases = channelUpdates
+        .map(() => "WHEN ? THEN ?")
+        .join(" ");
+      const idPlaceholders = channelUpdates.map(() => "?").join(", ");
+      await db.query(
+        `UPDATE videos
+         SET youtube_channel_id = CASE id ${channelCases} ELSE youtube_channel_id END,
+             youtube_views = CASE id ${viewCases} ELSE youtube_views END
+         WHERE id IN (${idPlaceholders})`,
+        [
+          ...channelUpdates.flatMap((video) => [video.id, video.youtube_channel_id]),
+          ...channelUpdates.flatMap((video) => [video.id, video.youtube_views ?? null]),
+          ...channelUpdates.map((video) => video.id),
+        ]
+      );
+    }
+
+    return enrichedVideos;
   } catch (error) {
+    if (!axios.isAxiosError(error)) throw error;
     console.error(
       "YouTube metadata error:",
       error.response?.status || error.message
@@ -230,13 +286,16 @@ app.get("/api/videos", async (req, res) => {
 });
 
 app.get("/api/videos/:id", async (req, res) => {
+  const videoId = parsePositiveId(req.params.id);
+  if (!videoId) return res.status(400).json({ message: "Invalid video ID." });
+
   const [rows] = await db.query(
     `SELECT v.*, u.name AS channel_name
      FROM videos v
      LEFT JOIN users u ON u.id = v.user_id
      WHERE v.id = ?
      LIMIT 1`,
-    [req.params.id]
+    [videoId]
   );
   if (rows.length === 0) return res.status(404).json({ message: "Video not found." });
   const [video] = await addYoutubeMetadata(rows);
@@ -247,35 +306,60 @@ app.get("/api/videos/:id", async (req, res) => {
 });
 
 app.post("/api/videos/:id/view", async (req, res) => {
-  await db.query("UPDATE videos SET views = views + 1 WHERE id = ?", [req.params.id]);
-  const [rows] = await db.query("SELECT views FROM videos WHERE id = ?", [req.params.id]);
-  return res.json({ views: rows[0]?.views || 0 });
+  const videoId = parsePositiveId(req.params.id);
+  if (!videoId) return res.status(400).json({ message: "Invalid video ID." });
+
+  const [result] = await db.query(
+    "UPDATE videos SET views = views + 1 WHERE id = ?",
+    [videoId]
+  );
+  if (result.affectedRows === 0) {
+    return res.status(404).json({ message: "Video not found." });
+  }
+
+  const [rows] = await db.query(
+    "SELECT views, youtube_views FROM videos WHERE id = ?",
+    [videoId]
+  );
+  return res.json({
+    views: rows[0].views,
+    youtube_views: rows[0].youtube_views,
+  });
 });
 
 app.get("/api/videos/:id/comments", async (req, res) => {
+  const videoId = parsePositiveId(req.params.id);
+  if (!videoId) return res.status(400).json({ message: "Invalid video ID." });
+
   const [rows] = await db.query(
     `SELECT c.id, c.content, c.created_at, u.id AS user_id, u.name
      FROM comments c JOIN users u ON u.id = c.user_id
      WHERE c.video_id = ?
      ORDER BY c.created_at DESC`,
-    [req.params.id]
+    [videoId]
   );
   return res.json({ comments: rows });
 });
 
 app.post("/api/videos/:id/comments", requireAuth, async (req, res) => {
+  const videoId = parsePositiveId(req.params.id);
+  if (!videoId) return res.status(400).json({ message: "Invalid video ID." });
+
   const content = String(req.body.content || "").trim();
   if (!content) return res.status(400).json({ message: "Comment cannot be empty." });
   if (content.length > 1000) return res.status(400).json({ message: "Comment is too long." });
 
   const [result] = await db.query(
     "INSERT INTO comments (video_id, user_id, content) VALUES (?, ?, ?)",
-    [req.params.id, req.user.sub, content]
+    [videoId, req.user.sub, content]
   );
   return res.status(201).json({ id: result.insertId, content });
 });
 
 app.put("/api/videos/:id/reaction", requireAuth, async (req, res) => {
+  const videoId = parsePositiveId(req.params.id);
+  if (!videoId) return res.status(400).json({ message: "Invalid video ID." });
+
   const type = req.body.type;
   if (!["like", "dislike"].includes(type)) {
     return res.status(400).json({ message: "Invalid reaction." });
@@ -283,7 +367,7 @@ app.put("/api/videos/:id/reaction", requireAuth, async (req, res) => {
   await db.query(
     `INSERT INTO likes (user_id, video_id, type) VALUES (?, ?, ?)
      ON DUPLICATE KEY UPDATE type = VALUES(type)`,
-    [req.user.sub, req.params.id, type]
+    [req.user.sub, videoId, type]
   );
   return res.json({ reaction: type });
 });
@@ -299,18 +383,24 @@ app.get("/api/history", requireAuth, async (req, res) => {
 });
 
 app.put("/api/history/:videoId", requireAuth, async (req, res) => {
+  const videoId = parsePositiveId(req.params.videoId);
+  if (!videoId) return res.status(400).json({ message: "Invalid video ID." });
+
   await db.query(
     `INSERT INTO watch_history (user_id, video_id) VALUES (?, ?)
      ON DUPLICATE KEY UPDATE watched_at = CURRENT_TIMESTAMP`,
-    [req.user.sub, req.params.videoId]
+    [req.user.sub, videoId]
   );
   return res.sendStatus(204);
 });
 
 app.delete("/api/history/:videoId", requireAuth, async (req, res) => {
+  const videoId = parsePositiveId(req.params.videoId);
+  if (!videoId) return res.status(400).json({ message: "Invalid video ID." });
+
   await db.query(
     "DELETE FROM watch_history WHERE user_id = ? AND video_id = ?",
-    [req.user.sub, req.params.videoId]
+    [req.user.sub, videoId]
   );
   return res.sendStatus(204);
 });
@@ -334,18 +424,21 @@ app.post("/api/playlists", requireAuth, async (req, res) => {
 });
 
 app.post("/api/playlists/:playlistId/videos", requireAuth, async (req, res) => {
-  const videoId = req.body.videoId;
-  if (!videoId) return res.status(400).json({ message: "Video is required." });
+  const playlistId = parsePositiveId(req.params.playlistId);
+  const videoId = parsePositiveId(req.body.videoId);
+  if (!playlistId || !videoId) {
+    return res.status(400).json({ message: "Valid playlist and video IDs are required." });
+  }
 
   const [owned] = await db.query(
     "SELECT id FROM playlists WHERE id = ? AND user_id = ?",
-    [req.params.playlistId, req.user.sub]
+    [playlistId, req.user.sub]
   );
   if (owned.length === 0) return res.status(404).json({ message: "Playlist not found." });
 
   await db.query(
     "INSERT IGNORE INTO playlist_videos (playlist_id, video_id) VALUES (?, ?)",
-    [req.params.playlistId, videoId]
+    [playlistId, videoId]
   );
   return res.status(201).json({ success: true });
 });
@@ -361,17 +454,65 @@ app.get("/api/subscriptions", requireAuth, async (req, res) => {
 });
 
 app.put("/api/subscriptions/:channelId", requireAuth, async (req, res) => {
+  const channelId = parsePositiveId(req.params.channelId);
+  if (!channelId) return res.status(400).json({ message: "Invalid local channel ID." });
+  if (channelId === Number(req.user.sub)) {
+    return res.status(400).json({ message: "You cannot subscribe to your own channel." });
+  }
+
+  const [channels] = await db.query("SELECT id FROM users WHERE id = ?", [channelId]);
+  if (channels.length === 0) {
+    return res.status(404).json({ message: "Channel not found." });
+  }
+
   await db.query(
     "INSERT IGNORE INTO subscriptions (user_id, channel_user_id) VALUES (?, ?)",
-    [req.user.sub, req.params.channelId]
+    [req.user.sub, channelId]
   );
   return res.json({ subscribed: true });
 });
 
 app.delete("/api/subscriptions/:channelId", requireAuth, async (req, res) => {
+  const channelId = parsePositiveId(req.params.channelId);
+  if (!channelId) return res.status(400).json({ message: "Invalid local channel ID." });
+
   await db.query(
     "DELETE FROM subscriptions WHERE user_id = ? AND channel_user_id = ?",
-    [req.user.sub, req.params.channelId]
+    [req.user.sub, channelId]
+  );
+  return res.json({ subscribed: false });
+});
+
+app.get("/api/youtube/subscriptions", requireAuth, async (req, res) => {
+  const [rows] = await db.query(
+    "SELECT youtube_channel_id FROM youtube_subscriptions WHERE user_id = ?",
+    [req.user.sub]
+  );
+  return res.json({ subscriptions: rows });
+});
+
+app.put("/api/youtube/subscriptions/:channelId", requireAuth, async (req, res) => {
+  const channelId = req.params.channelId;
+  if (!/^UC[\w-]{22}$/.test(channelId)) {
+    return res.status(400).json({ message: "Invalid YouTube channel ID." });
+  }
+
+  await db.query(
+    "INSERT IGNORE INTO youtube_subscriptions (user_id, youtube_channel_id) VALUES (?, ?)",
+    [req.user.sub, channelId]
+  );
+  return res.json({ subscribed: true });
+});
+
+app.delete("/api/youtube/subscriptions/:channelId", requireAuth, async (req, res) => {
+  const channelId = req.params.channelId;
+  if (!/^UC[\w-]{22}$/.test(channelId)) {
+    return res.status(400).json({ message: "Invalid YouTube channel ID." });
+  }
+
+  await db.query(
+    "DELETE FROM youtube_subscriptions WHERE user_id = ? AND youtube_channel_id = ?",
+    [req.user.sub, channelId]
   );
   return res.json({ subscribed: false });
 });
@@ -394,7 +535,31 @@ app.get("/api/youtube/search", async (req, res) => {
       },
       timeout: 10000,
     });
-    return res.json({ items: response.data.items || [] });
+    const items = response.data.items || [];
+    const youtubeVideoIds = [
+      ...new Set(items.map((item) => item.id?.videoId).filter(Boolean)),
+    ];
+    const localVideoIds = new Map();
+
+    if (youtubeVideoIds.length > 0) {
+      const placeholders = youtubeVideoIds.map(() => "?").join(", ");
+      const [localVideos] = await db.query(
+        `SELECT id, youtube_video_id
+         FROM videos
+         WHERE youtube_video_id IN (${placeholders})`,
+        youtubeVideoIds
+      );
+      for (const video of localVideos) {
+        localVideoIds.set(video.youtube_video_id, video.id);
+      }
+    }
+
+    return res.json({
+      items: items.map((item) => ({
+        ...item,
+        local_video_id: localVideoIds.get(item.id?.videoId) || null,
+      })),
+    });
   } catch (error) {
     console.error("YouTube API error:", error.response?.status || error.message);
     return res.status(502).json({ message: "Terjadi kesalahan saat mengambil data." });
