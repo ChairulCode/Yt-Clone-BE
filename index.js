@@ -43,6 +43,91 @@ function requireAuth(req, res, next) {
   }
 }
 
+async function addYoutubeMetadata(videos) {
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  const videoIds = [...new Set(videos.map((video) => video.embed_id).filter(Boolean))];
+  if (!apiKey || videoIds.length === 0) return videos;
+
+  try {
+    const videoResponse = await axios.get(
+      "https://www.googleapis.com/youtube/v3/videos",
+      {
+        params: {
+          part: "snippet,statistics",
+          id: videoIds.join(","),
+          key: apiKey,
+        },
+        timeout: 10000,
+      }
+    );
+    const youtubeVideos = videoResponse.data.items || [];
+    const channelIds = [
+      ...new Set(youtubeVideos.map((video) => video.snippet.channelId)),
+    ];
+    const channelResponse = channelIds.length
+      ? await axios.get("https://www.googleapis.com/youtube/v3/channels", {
+          params: {
+            part: "snippet,statistics",
+            id: channelIds.join(","),
+            key: apiKey,
+          },
+          timeout: 10000,
+        })
+      : { data: { items: [] } };
+
+    const channels = new Map(
+      (channelResponse.data.items || []).map((channel) => [
+        channel.id,
+        {
+          avatar:
+            channel.snippet.thumbnails?.high?.url ||
+            channel.snippet.thumbnails?.medium?.url ||
+            channel.snippet.thumbnails?.default?.url ||
+            null,
+          subscribers: channel.statistics?.hiddenSubscriberCount
+            ? null
+            : channel.statistics?.subscriberCount || null,
+        },
+      ])
+    );
+
+    const youtubeVideosById = new Map(
+      youtubeVideos.map((video) => [video.id, video])
+    );
+
+    return videos.map((video) => {
+      const sourceVideo = youtubeVideosById.get(video.embed_id);
+      if (!sourceVideo) return video;
+
+      const sourceChannel = channels.get(sourceVideo.snippet.channelId);
+      const thumbnails = sourceVideo.snippet.thumbnails || {};
+      return {
+        ...video,
+        title: sourceVideo.snippet.title,
+        description: sourceVideo.snippet.description,
+        thumbnail:
+          thumbnails.maxres?.url ||
+          thumbnails.high?.url ||
+          thumbnails.medium?.url ||
+          thumbnails.default?.url ||
+          video.thumbnail,
+        views: Number(sourceVideo.statistics?.viewCount || video.views),
+        channel_name: sourceVideo.snippet.channelTitle,
+        channel_id: sourceVideo.snippet.channelId,
+        channel_url: `https://www.youtube.com/channel/${sourceVideo.snippet.channelId}`,
+        channel_avatar: sourceChannel?.avatar || null,
+        channel_subscribers: sourceChannel?.subscribers || null,
+      };
+    });
+  } catch (error) {
+    console.error(
+      "YouTube metadata error:",
+      error.response?.status || error.message
+    );
+    return videos;
+  }
+}
+
 app.get("/", (req, res) => res.json({ status: "Server berjalan!" }));
 
 app.post("/api/login", authLimiter, async (req, res) => {
@@ -107,13 +192,57 @@ app.get("/api/me", requireAuth, async (req, res) => {
 });
 
 app.get("/api/videos", async (req, res) => {
+  const requestedLimit = Number.parseInt(req.query.limit, 10);
+  const limit = Number.isInteger(requestedLimit)
+    ? Math.min(Math.max(requestedLimit, 1), 100)
+    : 100;
+  const excludedIds = String(req.query.exclude || "")
+    .split(",")
+    .filter(Boolean)
+    .map(Number);
+
+  if (
+    excludedIds.length > 500 ||
+    excludedIds.some((id) => !Number.isSafeInteger(id) || id < 1)
+  ) {
+    return res.status(400).json({ message: "Invalid excluded video IDs." });
+  }
+
+  const exclusionClause = excludedIds.length
+    ? `WHERE v.id NOT IN (${excludedIds.map(() => "?").join(", ")})`
+    : "";
+
   const [rows] = await db.query(
     `SELECT v.*, u.name AS channel_name
      FROM videos v
      LEFT JOIN users u ON u.id = v.user_id
-     ORDER BY v.created_at DESC`
+     ${exclusionClause}
+     ORDER BY RAND()
+     LIMIT ?`,
+    [...excludedIds, limit]
   );
-  return res.json({ videos: rows });
+  const videos = await addYoutubeMetadata(rows);
+  return res.json({
+    videos,
+    youtubeMetadataConfigured: Boolean(process.env.YOUTUBE_API_KEY),
+  });
+});
+
+app.get("/api/videos/:id", async (req, res) => {
+  const [rows] = await db.query(
+    `SELECT v.*, u.name AS channel_name
+     FROM videos v
+     LEFT JOIN users u ON u.id = v.user_id
+     WHERE v.id = ?
+     LIMIT 1`,
+    [req.params.id]
+  );
+  if (rows.length === 0) return res.status(404).json({ message: "Video not found." });
+  const [video] = await addYoutubeMetadata(rows);
+  return res.json({
+    video,
+    youtubeMetadataConfigured: Boolean(process.env.YOUTUBE_API_KEY),
+  });
 });
 
 app.post("/api/videos/:id/view", async (req, res) => {
