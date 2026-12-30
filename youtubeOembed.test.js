@@ -1,26 +1,45 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { enrichVideosFromOembed } = require("./youtubeOembed");
+const {
+  enrichVideosFromOembed,
+  getImageDimensions,
+  loadVerifiedThumbnail,
+} = require("./youtubeOembed");
 
-test("oEmbed metadata fills missing real channel details without replacing unrelated video data", async () => {
+function pngHeader(width, height) {
+  const image = Buffer.alloc(24);
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(image);
+  image.writeUInt32BE(width, 16);
+  image.writeUInt32BE(height, 20);
+  return image;
+}
+
+test("oEmbed metadata keeps only a loaded, identified original thumbnail", async () => {
   const video = {
     id: 8,
     youtube_video_id: "abc123",
     title: "Video title",
-    thumbnail: "",
+    thumbnail: "https://img.youtube.com/vi/abc123/hqdefault.jpg",
   };
   const request = async (url, config) => {
-    assert.equal(url, "https://www.youtube.com/oembed");
-    assert.equal(
-      config.params.url,
-      "https://www.youtube.com/watch?v=abc123"
-    );
+    if (url === "https://www.youtube.com/oembed") {
+      assert.equal(
+        config.params.url,
+        "https://www.youtube.com/watch?v=abc123"
+      );
+      return {
+        data: {
+          author_name: "Actual Channel",
+          author_url: "https://www.youtube.com/@actual-channel",
+          thumbnail_url: "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+        },
+      };
+    }
+
     return {
-      data: {
-        author_name: "Actual Channel",
-        author_url: "https://www.youtube.com/@actual-channel",
-        thumbnail_url: "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
-      },
+      status: 200,
+      headers: { "content-type": "image/png" },
+      data: pngHeader(480, 360),
     };
   };
 
@@ -31,14 +50,45 @@ test("oEmbed metadata fills missing real channel details without replacing unrel
   assert.equal(enriched.thumbnail, "https://i.ytimg.com/vi/abc123/hqdefault.jpg");
 });
 
-test("oEmbed failure or unavailable video metadata preserves the original video", async () => {
+test("unavailable YouTube videos are omitted instead of reusing the database placeholder", async () => {
   const videos = [
-    { id: 1, title: "No provider ID" },
-    { id: 2, youtube_video_id: "deleted", title: "Unavailable" },
+    {
+      id: 1,
+      youtube_video_id: "deleted123",
+      title: "Deleted",
+      thumbnail: "https://img.youtube.com/vi/deleted123/hqdefault.jpg",
+    },
+    { id: 2, title: "Local video", thumbnail: "https://example.test/local.jpg" },
   ];
-  const enriched = await enrichVideosFromOembed(videos, async () => {
-    throw new Error("unavailable");
-  });
+  const request = async () => {
+    throw new Error("YouTube returned 404");
+  };
 
-  assert.deepEqual(enriched, videos);
+  const enriched = await enrichVideosFromOembed(videos, request);
+  assert.deepEqual(enriched, [videos[1]]);
+});
+
+test("a gray low-resolution HQ placeholder is not accepted as a real thumbnail", async () => {
+  const thumbnail = await loadVerifiedThumbnail(
+    "abc123",
+    [
+      "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+      "https://i.ytimg.com/vi/abc123/mqdefault.jpg",
+    ],
+    async () => ({
+      status: 200,
+      headers: { "content-type": "image/png" },
+      data: pngHeader(120, 90),
+    })
+  );
+
+  assert.equal(thumbnail, null);
+});
+
+test("image identification reads common thumbnail dimensions and rejects unknown data", () => {
+  assert.deepEqual(getImageDimensions(pngHeader(480, 360)), {
+    width: 480,
+    height: 360,
+  });
+  assert.equal(getImageDimensions(Buffer.from("not an image")), null);
 });

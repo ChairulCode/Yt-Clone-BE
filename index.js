@@ -14,7 +14,10 @@ const {
   decodeCursor,
   encodeCursor,
 } = require("./videoPagination");
-const { enrichVideosFromOembed } = require("./youtubeOembed");
+const {
+  enrichVideosFromOembed,
+  loadVerifiedThumbnail,
+} = require("./youtubeOembed");
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -166,12 +169,13 @@ async function addYoutubeMetadata(videos) {
           description: sourceVideo.snippet.description,
           published_at: sourceVideo.snippet.publishedAt,
           youtube_channel_id: sourceVideo.snippet.channelId,
-          thumbnail:
-            thumbnails.maxres?.url ||
-            thumbnails.high?.url ||
-            thumbnails.medium?.url ||
-            thumbnails.default?.url ||
-            null,
+          thumbnailCandidates: [
+            thumbnails.maxres?.url,
+            thumbnails.standard?.url,
+            thumbnails.high?.url,
+            thumbnails.medium?.url,
+            thumbnails.default?.url,
+          ].filter(Boolean),
           youtube_views:
             sourceVideo.statistics?.viewCount != null
               ? Number(sourceVideo.statistics.viewCount)
@@ -210,17 +214,51 @@ async function addYoutubeMetadata(videos) {
     youtubeMetadataCache.delete(youtubeMetadataCache.keys().next().value);
   }
 
-  const enrichedVideos = videos.map((video) => {
-    const metadata = metadataById.get(video.youtube_video_id);
-    return metadata
-      ? {
-          ...video,
-          ...metadata,
-          thumbnail: metadata.thumbnail || video.thumbnail,
-          youtube_views: metadata.youtube_views ?? video.youtube_views,
+  const imageRequest = axios.get.bind(axios);
+  const verifiedThumbnails = new Map(
+    await Promise.all(
+      videos.map(async (video) => {
+        const metadata = metadataById.get(video.youtube_video_id);
+        const thumbnail = metadata
+          ? await loadVerifiedThumbnail(
+              video.youtube_video_id,
+              metadata.thumbnailCandidates || [],
+              imageRequest
+            )
+          : null;
+        return [video.id, thumbnail];
+      })
+    )
+  );
+  const videosNeedingOembed = videos.filter(
+    (video) => video.youtube_video_id && !verifiedThumbnails.get(video.id)
+  );
+  const oembedVideos = await enrichVideosFromOembed(
+    videosNeedingOembed,
+    imageRequest
+  );
+  const oembedById = new Map(oembedVideos.map((video) => [video.id, video]));
+  const enrichedVideos = (
+    await Promise.all(
+      videos.map(async (video) => {
+        if (!video.youtube_video_id) return video;
+
+        const metadata = metadataById.get(video.youtube_video_id);
+        const thumbnail = verifiedThumbnails.get(video.id);
+        if (metadata && thumbnail) {
+          const { thumbnailCandidates, ...publicMetadata } = metadata;
+          return {
+            ...video,
+            ...publicMetadata,
+            thumbnail,
+            youtube_views: metadata.youtube_views ?? video.youtube_views,
+          };
         }
-      : video;
-  });
+
+        return oembedById.get(video.id) || null;
+      })
+    )
+  ).filter(Boolean);
   const originalById = new Map(videos.map((video) => [video.id, video]));
   const channelUpdates = enrichedVideos.filter((video) => {
     if (!video.id || !video.youtube_channel_id) return false;
