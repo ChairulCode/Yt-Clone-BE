@@ -623,7 +623,7 @@ app.post(
        ON DUPLICATE KEY UPDATE
          progress_seconds = VALUES(progress_seconds),
          duration_seconds = VALUES(duration_seconds),
-         completed = VALUES(completed),
+         completed = GREATEST(completed, VALUES(completed)),
          watched_at = CURRENT_TIMESTAMP`,
       [
         req.user.sub,
@@ -1058,7 +1058,7 @@ app.get(
     );
     return res.json({
       subscribers: Number(rows[0].subscribers),
-      subscribed: Boolean(rows[0].subscribed),
+      subscribed: Number(rows[0].subscribed) > 0,
     });
   })
 );
@@ -1118,7 +1118,7 @@ app.get(
     );
     return res.json({
       subscribers: Number(rows[0].subscribers),
-      subscribed: Boolean(rows[0].subscribed),
+      subscribed: Number(rows[0].subscribed) > 0,
     });
   })
 );

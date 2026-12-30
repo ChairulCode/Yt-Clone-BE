@@ -156,6 +156,21 @@ PREPARE migration_statement FROM @migration_sql;
 EXECUTE migration_statement;
 DEALLOCATE PREPARE migration_statement;
 
+SET @has_video_youtube_channel_index = (
+  SELECT COUNT(*) FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'videos'
+    AND INDEX_NAME = 'idx_videos_youtube_channel_id'
+);
+SET @migration_sql = IF(
+  @has_video_youtube_channel_index = 0,
+  'CREATE INDEX idx_videos_youtube_channel_id ON videos (youtube_channel_id)',
+  'SELECT 1'
+);
+PREPARE migration_statement FROM @migration_sql;
+EXECUTE migration_statement;
+DEALLOCATE PREPARE migration_statement;
+
 CREATE TABLE IF NOT EXISTS youtube_subscriptions (
   user_id INT UNSIGNED NOT NULL,
   youtube_channel_id VARCHAR(100) NOT NULL,
@@ -195,6 +210,22 @@ PREPARE migration_statement FROM @migration_sql;
 EXECUTE migration_statement;
 DEALLOCATE PREPARE migration_statement;
 
+SET @has_comment_parent_foreign_key = (
+  SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'comments'
+    AND COLUMN_NAME = 'parent_id'
+    AND REFERENCED_TABLE_NAME = 'comments'
+);
+SET @migration_sql = IF(
+  @has_comment_parent_foreign_key = 0,
+  'ALTER TABLE comments ADD CONSTRAINT fk_comments_parent FOREIGN KEY (parent_id) REFERENCES comments(id) ON DELETE SET NULL',
+  'SELECT 1'
+);
+PREPARE migration_statement FROM @migration_sql;
+EXECUTE migration_statement;
+DEALLOCATE PREPARE migration_statement;
+
 SET @has_comment_status = (
   SELECT COUNT(*) FROM information_schema.COLUMNS
   WHERE TABLE_SCHEMA = DATABASE()
@@ -219,6 +250,36 @@ SET @has_comment_updated_at = (
 SET @migration_sql = IF(
   @has_comment_updated_at = 0,
   'ALTER TABLE comments ADD COLUMN updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+  'SELECT 1'
+);
+PREPARE migration_statement FROM @migration_sql;
+EXECUTE migration_statement;
+DEALLOCATE PREPARE migration_statement;
+
+SET @has_comments_video_created_index = (
+  SELECT COUNT(*) FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'comments'
+    AND INDEX_NAME = 'idx_comments_video_created'
+);
+SET @migration_sql = IF(
+  @has_comments_video_created_index = 0,
+  'CREATE INDEX idx_comments_video_created ON comments (video_id, created_at, id)',
+  'SELECT 1'
+);
+PREPARE migration_statement FROM @migration_sql;
+EXECUTE migration_statement;
+DEALLOCATE PREPARE migration_statement;
+
+SET @has_comments_parent_index = (
+  SELECT COUNT(*) FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'comments'
+    AND INDEX_NAME = 'idx_comments_parent'
+);
+SET @migration_sql = IF(
+  @has_comments_parent_index = 0,
+  'CREATE INDEX idx_comments_parent ON comments (parent_id)',
   'SELECT 1'
 );
 PREPARE migration_statement FROM @migration_sql;
@@ -286,6 +347,21 @@ SET @has_playlist_position = (
 SET @migration_sql = IF(
   @has_playlist_position = 0,
   'ALTER TABLE playlist_videos ADD COLUMN position INT UNSIGNED NOT NULL DEFAULT 0 AFTER video_id',
+  'SELECT 1'
+);
+PREPARE migration_statement FROM @migration_sql;
+EXECUTE migration_statement;
+DEALLOCATE PREPARE migration_statement;
+
+SET @has_playlist_position_index = (
+  SELECT COUNT(*) FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'playlist_videos'
+    AND INDEX_NAME = 'idx_playlist_position'
+);
+SET @migration_sql = IF(
+  @has_playlist_position_index = 0,
+  'CREATE INDEX idx_playlist_position ON playlist_videos (playlist_id, position, created_at)',
   'SELECT 1'
 );
 PREPARE migration_statement FROM @migration_sql;
