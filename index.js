@@ -17,7 +17,10 @@ app.use(
   cors({
     origin: process.env.CORS_ORIGIN
       ? process.env.CORS_ORIGIN.split(",").map((origin) => origin.trim())
-      : "http://localhost:5173",
+      : [
+          "http://localhost:5173",
+          "https://youtube-clone-lovat-theta.vercel.app",
+        ],
   })
 );
 app.use(express.json({ limit: "1mb" }));
